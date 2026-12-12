@@ -1,543 +1,167 @@
-{
-  "nbformat": 4,
-  "nbformat_minor": 0,
-  "metadata": {
-    "colab": {
-      "provenance": [],
-      "gpuType": "T4",
-      "authorship_tag": "ABX9TyM/S3LNGinzWIB4u0ep36FT",
-      "include_colab_link": true
-    },
-    "kernelspec": {
-      "name": "python3",
-      "display_name": "Python 3"
-    },
-    "language_info": {
-      "name": "python"
-    },
-    "accelerator": "GPU"
-  },
-  "cells": [
-    {
-      "cell_type": "markdown",
-      "metadata": {
-        "id": "view-in-github",
-        "colab_type": "text"
-      },
-      "source": [
-        "<a href=\"https://colab.research.google.com/github/Onindo-into2/E-Commerce-Sales-Data-Analysis-EDA/blob/main/ElectrictityPredictionModel.py\" target=\"_parent\"><img src=\"https://colab.research.google.com/assets/colab-badge.svg\" alt=\"Open In Colab\"/></a>"
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "# Tomorrow's electricity demand predictor (Bangladesh)\n",
-        "import os\n",
-        "import pandas as pd\n",
-        "import numpy as np\n",
-        "import streamlit as st\n",
-        "from sklearn.ensemble import RandomForestRegressor\n",
-        "from xgboost import XGBRegressor\n",
-        "from sklearn.model_selection import train_test_split\n",
-        "from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error\n",
-        "\n",
-        "st.title(\"Bangladesh Electricity Demand Predictor\")\n",
-        "\n",
-        "TARGET = \"Max. Demand at eve. peak (Generation end)\"\n",
-        "TEMP = \"Maximum Temperature in Dhaka was\"\n",
-        "BAD_TEXT = [\"_\", \"-\", \"--\", \"?\", \"n/a\", \"na\", \"nan\", \"none\", \"null\", \"\"]\n",
-        "\n",
-        "\n",
-        "def read_file():\n",
-        "    # look for the csv or xlsx in the current folder and in colab's /content\n",
-        "    for folder in [\".\", \"/content\"]:\n",
-        "        for name in [\"Bangladesh_Electricity_Dataset_2019_2026.csv\",\n",
-        "                     \"Bangladesh_Electricity_Dataset_2019_2026.xlsx\"]:\n",
-        "            path = os.path.join(folder, name)\n",
-        "            if os.path.exists(path):\n",
-        "                if name.endswith(\".xlsx\"):\n",
-        "                    return pd.read_excel(path)\n",
-        "                return pd.read_csv(path)\n",
-        "    st.error(\"Dataset file not found. Keep it in the same folder as app.py\")\n",
-        "    st.stop()\n",
-        "\n",
-        "\n",
-        "@st.cache_data\n",
-        "def load_data():\n",
-        "    df = read_file()\n",
-        "    print(\"BEFORE CLEANING\")\n",
-        "    df.info()\n",
-        "    print(df.isnull().sum())\n",
-        "    nulls_before = int(df.isnull().sum().sum())\n",
-        "\n",
-        "    # fix dates, remove duplicate rows and duplicate dates\n",
-        "    df[\"Date\"] = pd.to_datetime(df[\"Date\"], errors=\"coerce\")\n",
-        "    df = df.dropna(subset=[\"Date\"])\n",
-        "    df = df.drop_duplicates()\n",
-        "    df = df.drop_duplicates(subset=\"Date\", keep=\"last\")\n",
-        "    df = df.sort_values(\"Date\").reset_index(drop=True)\n",
-        "\n",
-        "    # drop columns with more than 50% missing\n",
-        "    df = df.drop(columns=df.columns[df.isnull().mean() > 0.5])\n",
-        "\n",
-        "    # text columns: strip, lowercase, fix fake missing values, convert numbers stored as text\n",
-        "    for c in df.select_dtypes(include=[\"object\", \"string\"]).columns:\n",
-        "        df[c] = df[c].astype(str).str.strip().str.lower()\n",
-        "        df[c] = df[c].replace(BAD_TEXT, np.nan)\n",
-        "        num = pd.to_numeric(df[c].str.replace(r\"[^0-9.\\-]\", \"\", regex=True), errors=\"coerce\")\n",
-        "        if num.notna().mean() > 0.8:\n",
-        "            df[c] = num\n",
-        "\n",
-        "    # impossible values -> missing (negative demand, strange temperature)\n",
-        "    df.loc[df[TARGET] <= 0, TARGET] = np.nan\n",
-        "    df.loc[(df[TEMP] < 10) | (df[TEMP] > 50), TEMP] = np.nan\n",
-        "\n",
-        "    # fill missing: numbers -> neighbour days, then median, text -> mode\n",
-        "    num_cols = df.select_dtypes(include=\"number\").columns\n",
-        "    df[num_cols] = df[num_cols].interpolate(limit_direction=\"both\")\n",
-        "    df[num_cols] = df[num_cols].fillna(df[num_cols].median())\n",
-        "    for c in df.select_dtypes(include=[\"object\", \"string\"]).columns:\n",
-        "        df[c] = df[c].fillna(df[c].mode()[0])\n",
-        "\n",
-        "    # clip outliers in the target using IQR\n",
-        "    q1, q3 = df[TARGET].quantile(0.25), df[TARGET].quantile(0.75)\n",
-        "    df[TARGET] = df[TARGET].clip(q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1))\n",
-        "\n",
-        "    print(\"AFTER CLEANING\")\n",
-        "    df.info()\n",
-        "    print(df.isnull().sum())\n",
-        "\n",
-        "    # keep needed columns, add missing days\n",
-        "    df = df[[\"Date\", TARGET, TEMP, \"Holiday_cat\"]]\n",
-        "    df = df.set_index(\"Date\").asfreq(\"D\")\n",
-        "    df = df.interpolate(limit_direction=\"both\").reset_index()\n",
-        "    df.columns = [\"date\", \"demand\", \"temp\", \"holiday\"]\n",
-        "    df[\"holiday\"] = df[\"holiday\"].round().astype(int)\n",
-        "    nulls_after = int(df.isnull().sum().sum())\n",
-        "    print(\"Final null values:\", nulls_after)\n",
-        "    return df, nulls_before, nulls_after\n",
-        "\n",
-        "\n",
-        "@st.cache_resource\n",
-        "def train_model(df):\n",
-        "    d = pd.DataFrame()\n",
-        "    d[\"today\"] = df[\"demand\"]\n",
-        "    d[\"lag1\"] = df[\"demand\"].shift(1)              # yesterday\n",
-        "    d[\"lag7\"] = df[\"demand\"].shift(7)              # 7 days ago\n",
-        "    d[\"avg7\"] = df[\"demand\"].rolling(7).mean()     # last 7 days average\n",
-        "    d[\"temp\"] = df[\"temp\"]\n",
-        "    d[\"dow\"] = (df[\"date\"] + pd.Timedelta(days=1)).dt.dayofweek   # tomorrow's weekday\n",
-        "    d[\"month\"] = (df[\"date\"] + pd.Timedelta(days=1)).dt.month\n",
-        "    d[\"holiday\"] = df[\"holiday\"].shift(-1)         # tomorrow's holiday type\n",
-        "    d[\"change\"] = df[\"demand\"].shift(-1) - df[\"demand\"]   # target: change from today\n",
-        "    d = d.dropna()     # only the first 7 rows and the last row are dropped here\n",
-        "\n",
-        "    X = d.drop(columns=\"change\")\n",
-        "    y = d[\"change\"]\n",
-        "    # no shuffle because this is time series data\n",
-        "    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)\n",
-        "\n",
-        "    models = {\n",
-        "        \"Random Forest\": RandomForestRegressor(n_estimators=200, min_samples_leaf=5, random_state=42),\n",
-        "        \"XGBoost\": XGBRegressor(n_estimators=300, learning_rate=0.05, max_depth=4, random_state=42),\n",
-        "    }\n",
-        "    results = []\n",
-        "    for name, model in models.items():\n",
-        "        model.fit(X_train, y_train)\n",
-        "        y_pred = model.predict(X_test) + X_test[\"today\"]\n",
-        "        y_true = y_test + X_test[\"today\"]\n",
-        "        r2 = r2_score(y_true, y_pred)\n",
-        "        mae = mean_absolute_error(y_true, y_pred)\n",
-        "        rmse = np.sqrt(mean_squared_error(y_true, y_pred))\n",
-        "        print(name, \"R2:\", r2, \"MAE:\", mae, \"RMSE:\", rmse)\n",
-        "        results.append([name, round(r2, 3), round(mae), round(rmse)])\n",
-        "    results = pd.DataFrame(results, columns=[\"Model\", \"R2\", \"MAE (MW)\", \"RMSE (MW)\"])\n",
-        "    return models, results\n",
-        "\n",
-        "\n",
-        "df, nulls_before, nulls_after = load_data()\n",
-        "models, results = train_model(df)\n",
-        "\n",
-        "with st.expander(\"Data cleaning report\"):\n",
-        "    st.write(\"Rows after cleaning: %d\" % len(df))\n",
-        "    st.write(\"Null values before cleaning: %d\" % nulls_before)\n",
-        "    st.write(\"Null values after cleaning: %d\" % nulls_after)\n",
-        "\n",
-        "st.subheader(\"Model comparison (test data)\")\n",
-        "st.table(results)\n",
-        "\n",
-        "choice = st.selectbox(\"Choose model\", list(models.keys()))\n",
-        "score = results[results[\"Model\"] == choice].iloc[0]\n",
-        "st.write(\"%s score -> R2: %.3f | MAE: %.0f MW | RMSE: %.0f MW\" % (choice, score[\"R2\"], score[\"MAE (MW)\"], score[\"RMSE (MW)\"]))\n",
-        "\n",
-        "# default values = last row of the dataset\n",
-        "last = df.iloc[-1]\n",
-        "st.subheader(\"Enter today's data\")\n",
-        "today = st.number_input(\"Today's peak demand (MW)\", value=float(last[\"demand\"]))\n",
-        "lag1 = st.number_input(\"Yesterday's peak demand (MW)\", value=float(df[\"demand\"].iloc[-2]))\n",
-        "lag7 = st.number_input(\"Peak demand 7 days ago (MW)\", value=float(df[\"demand\"].iloc[-8]))\n",
-        "avg7 = st.number_input(\"Average peak demand of last 7 days (MW)\", value=float(df[\"demand\"].iloc[-7:].mean()))\n",
-        "temp = st.number_input(\"Today's max temperature in Dhaka (C)\", value=float(last[\"temp\"]))\n",
-        "tomorrow = st.date_input(\"Tomorrow's date\", value=(last[\"date\"] + pd.Timedelta(days=1)).date())\n",
-        "holiday = st.selectbox(\"Tomorrow is a holiday? (0 = no, 1-3 = holiday type)\", [0, 1, 2, 3])\n",
-        "\n",
-        "if st.button(\"Predict tomorrow's demand\"):\n",
-        "    row = pd.DataFrame([[today, lag1, lag7, avg7, temp, tomorrow.weekday(), tomorrow.month, holiday]],\n",
-        "                       columns=[\"today\", \"lag1\", \"lag7\", \"avg7\", \"temp\", \"dow\", \"month\", \"holiday\"])\n",
-        "    pred = today + models[choice].predict(row)[0]\n",
-        "    st.success(\"%s predicts %.0f MW for %s\" % (choice, pred, tomorrow))\n",
-        "\n",
-        "st.subheader(\"Recent demand\")\n",
-        "st.line_chart(df.set_index(\"date\")[\"demand\"].tail(120))"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "-CTjOtGrdEK-",
-        "outputId": "a4101c1e-b840-454b-e4f3-c63acd617070"
-      },
-      "execution_count": 5,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stderr",
-          "text": [
-            "2026-12-12 13:32:49.223 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:49.225 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:49.227 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:49.244 No runtime found, using MemoryCacheStorageManager\n",
-            "2026-12-12 13:32:49.268 No runtime found, using MemoryCacheStorageManager\n",
-            "2026-12-12 13:32:49.278 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "BEFORE CLEANING\n",
-            "<class 'pandas.core.frame.DataFrame'>\n",
-            "RangeIndex: 2428 entries, 0 to 2427\n",
-            "Data columns (total 45 columns):\n",
-            " #   Column                                       Non-Null Count  Dtype  \n",
-            "---  ------                                       --------------  -----  \n",
-            " 0   Date                                         2428 non-null   object \n",
-            " 1   Day of the week                              2428 non-null   object \n",
-            " 2   Year                                         2428 non-null   int64  \n",
-            " 3   Month                                        2428 non-null   int64  \n",
-            " 4   Max. Demand at eve. peak (Generation end)    2427 non-null   float64\n",
-            " 5   Max. Demand at eve. peak (Sub-station end)   2426 non-null   float64\n",
-            " 6   Highest Generation (Generation end)          2427 non-null   float64\n",
-            " 7   Minimum Generation (Generation end)          2427 non-null   float64\n",
-            " 8   Day-peak Generation (Generation end)         2427 non-null   float64\n",
-            " 9   Evening-peak Generation (Generation end)     2427 non-null   float64\n",
-            " 10  Minimum Generation Forecast up to 8:00 hrs.  1850 non-null   float64\n",
-            " 11  Maximum Temperature in Dhaka was             2404 non-null   float64\n",
-            " 12  Gas/LF limitation                            2427 non-null   float64\n",
-            " 13  Coal supply Limitation                       2420 non-null   float64\n",
-            " 14  Low water level in Kaptai lake               2427 non-null   float64\n",
-            " 15  Plants under shut down/ maintenance          2427 non-null   float64\n",
-            " 16  Dhaka_demand                                 2427 non-null   float64\n",
-            " 17  Dhaka_supply                                 2427 non-null   float64\n",
-            " 18  Dhaka_load                                   2427 non-null   float64\n",
-            " 19  Chattogram_demand                            2427 non-null   float64\n",
-            " 20  Chattogram_supply                            2427 non-null   float64\n",
-            " 21  Chattogram_load                              2427 non-null   float64\n",
-            " 22  Rajshahi_demand                              2427 non-null   float64\n",
-            " 23  Rajshahi_supply                              2427 non-null   float64\n",
-            " 24  Rajshahi_load                                2427 non-null   float64\n",
-            " 25  Mymensingh_demand                            2427 non-null   float64\n",
-            " 26  Mymensingh_supply                            2427 non-null   float64\n",
-            " 27  Mymensingh_load                              2427 non-null   float64\n",
-            " 28  Sylhet_demand                                2427 non-null   float64\n",
-            " 29  Sylhet_supply                                2427 non-null   float64\n",
-            " 30  Sylhet_load                                  2427 non-null   float64\n",
-            " 31  Barishal_demand                              2427 non-null   float64\n",
-            " 32  Barishal_supply                              2427 non-null   float64\n",
-            " 33  Barishal_load                                2427 non-null   float64\n",
-            " 34  Rangpur_demand                               2427 non-null   float64\n",
-            " 35  Rangpur_supply                               2427 non-null   float64\n",
-            " 36  Rangpur_load                                 2427 non-null   float64\n",
-            " 37  Cumilla_demand                               2427 non-null   float64\n",
-            " 38  Cumilla_supply                               2427 non-null   float64\n",
-            " 39  Cumilla_load                                 2427 non-null   float64\n",
-            " 40  Khulna_demand                                2427 non-null   float64\n",
-            " 41  Khulna_supply                                2427 non-null   float64\n",
-            " 42  Khulna_load                                  2427 non-null   float64\n",
-            " 43  Holiday name                                 2428 non-null   object \n",
-            " 44  Holiday_cat                                  2428 non-null   int64  \n",
-            "dtypes: float64(39), int64(3), object(3)\n",
-            "memory usage: 853.7+ KB\n",
-            "Date                                             0\n",
-            "Day of the week                                  0\n",
-            "Year                                             0\n",
-            "Month                                            0\n",
-            "Max. Demand at eve. peak (Generation end)        1\n",
-            "Max. Demand at eve. peak (Sub-station end)       2\n",
-            "Highest Generation (Generation end)              1\n",
-            "Minimum Generation (Generation end)              1\n",
-            "Day-peak Generation (Generation end)             1\n",
-            "Evening-peak Generation (Generation end)         1\n",
-            "Minimum Generation Forecast up to 8:00 hrs.    578\n",
-            "Maximum Temperature in Dhaka was                24\n",
-            "Gas/LF limitation                                1\n",
-            "Coal supply Limitation                           8\n",
-            "Low water level in Kaptai lake                   1\n",
-            "Plants under shut down/ maintenance              1\n",
-            "Dhaka_demand                                     1\n",
-            "Dhaka_supply                                     1\n",
-            "Dhaka_load                                       1\n",
-            "Chattogram_demand                                1\n",
-            "Chattogram_supply                                1\n",
-            "Chattogram_load                                  1\n",
-            "Rajshahi_demand                                  1\n",
-            "Rajshahi_supply                                  1\n",
-            "Rajshahi_load                                    1\n",
-            "Mymensingh_demand                                1\n",
-            "Mymensingh_supply                                1\n",
-            "Mymensingh_load                                  1\n",
-            "Sylhet_demand                                    1\n",
-            "Sylhet_supply                                    1\n",
-            "Sylhet_load                                      1\n",
-            "Barishal_demand                                  1\n",
-            "Barishal_supply                                  1\n",
-            "Barishal_load                                    1\n",
-            "Rangpur_demand                                   1\n",
-            "Rangpur_supply                                   1\n",
-            "Rangpur_load                                     1\n",
-            "Cumilla_demand                                   1\n",
-            "Cumilla_supply                                   1\n",
-            "Cumilla_load                                     1\n",
-            "Khulna_demand                                    1\n",
-            "Khulna_supply                                    1\n",
-            "Khulna_load                                      1\n",
-            "Holiday name                                     0\n",
-            "Holiday_cat                                      0\n",
-            "dtype: int64\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stderr",
-          "text": [
-            "2026-12-12 13:32:49.925 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "AFTER CLEANING\n",
-            "<class 'pandas.core.frame.DataFrame'>\n",
-            "RangeIndex: 2428 entries, 0 to 2427\n",
-            "Data columns (total 45 columns):\n",
-            " #   Column                                       Non-Null Count  Dtype         \n",
-            "---  ------                                       --------------  -----         \n",
-            " 0   Date                                         2428 non-null   datetime64[ns]\n",
-            " 1   Day of the week                              2428 non-null   object        \n",
-            " 2   Year                                         2428 non-null   int64         \n",
-            " 3   Month                                        2428 non-null   int64         \n",
-            " 4   Max. Demand at eve. peak (Generation end)    2428 non-null   float64       \n",
-            " 5   Max. Demand at eve. peak (Sub-station end)   2428 non-null   float64       \n",
-            " 6   Highest Generation (Generation end)          2428 non-null   float64       \n",
-            " 7   Minimum Generation (Generation end)          2428 non-null   float64       \n",
-            " 8   Day-peak Generation (Generation end)         2428 non-null   float64       \n",
-            " 9   Evening-peak Generation (Generation end)     2428 non-null   float64       \n",
-            " 10  Minimum Generation Forecast up to 8:00 hrs.  2428 non-null   float64       \n",
-            " 11  Maximum Temperature in Dhaka was             2428 non-null   float64       \n",
-            " 12  Gas/LF limitation                            2428 non-null   float64       \n",
-            " 13  Coal supply Limitation                       2428 non-null   float64       \n",
-            " 14  Low water level in Kaptai lake               2428 non-null   float64       \n",
-            " 15  Plants under shut down/ maintenance          2428 non-null   float64       \n",
-            " 16  Dhaka_demand                                 2428 non-null   float64       \n",
-            " 17  Dhaka_supply                                 2428 non-null   float64       \n",
-            " 18  Dhaka_load                                   2428 non-null   float64       \n",
-            " 19  Chattogram_demand                            2428 non-null   float64       \n",
-            " 20  Chattogram_supply                            2428 non-null   float64       \n",
-            " 21  Chattogram_load                              2428 non-null   float64       \n",
-            " 22  Rajshahi_demand                              2428 non-null   float64       \n",
-            " 23  Rajshahi_supply                              2428 non-null   float64       \n",
-            " 24  Rajshahi_load                                2428 non-null   float64       \n",
-            " 25  Mymensingh_demand                            2428 non-null   float64       \n",
-            " 26  Mymensingh_supply                            2428 non-null   float64       \n",
-            " 27  Mymensingh_load                              2428 non-null   float64       \n",
-            " 28  Sylhet_demand                                2428 non-null   float64       \n",
-            " 29  Sylhet_supply                                2428 non-null   float64       \n",
-            " 30  Sylhet_load                                  2428 non-null   float64       \n",
-            " 31  Barishal_demand                              2428 non-null   float64       \n",
-            " 32  Barishal_supply                              2428 non-null   float64       \n",
-            " 33  Barishal_load                                2428 non-null   float64       \n",
-            " 34  Rangpur_demand                               2428 non-null   float64       \n",
-            " 35  Rangpur_supply                               2428 non-null   float64       \n",
-            " 36  Rangpur_load                                 2428 non-null   float64       \n",
-            " 37  Cumilla_demand                               2428 non-null   float64       \n",
-            " 38  Cumilla_supply                               2428 non-null   float64       \n",
-            " 39  Cumilla_load                                 2428 non-null   float64       \n",
-            " 40  Khulna_demand                                2428 non-null   float64       \n",
-            " 41  Khulna_supply                                2428 non-null   float64       \n",
-            " 42  Khulna_load                                  2428 non-null   float64       \n",
-            " 43  Holiday name                                 2428 non-null   object        \n",
-            " 44  Holiday_cat                                  2428 non-null   int64         \n",
-            "dtypes: datetime64[ns](1), float64(39), int64(3), object(2)\n",
-            "memory usage: 853.7+ KB\n",
-            "Date                                           0\n",
-            "Day of the week                                0\n",
-            "Year                                           0\n",
-            "Month                                          0\n",
-            "Max. Demand at eve. peak (Generation end)      0\n",
-            "Max. Demand at eve. peak (Sub-station end)     0\n",
-            "Highest Generation (Generation end)            0\n",
-            "Minimum Generation (Generation end)            0\n",
-            "Day-peak Generation (Generation end)           0\n",
-            "Evening-peak Generation (Generation end)       0\n",
-            "Minimum Generation Forecast up to 8:00 hrs.    0\n",
-            "Maximum Temperature in Dhaka was               0\n",
-            "Gas/LF limitation                              0\n",
-            "Coal supply Limitation                         0\n",
-            "Low water level in Kaptai lake                 0\n",
-            "Plants under shut down/ maintenance            0\n",
-            "Dhaka_demand                                   0\n",
-            "Dhaka_supply                                   0\n",
-            "Dhaka_load                                     0\n",
-            "Chattogram_demand                              0\n",
-            "Chattogram_supply                              0\n",
-            "Chattogram_load                                0\n",
-            "Rajshahi_demand                                0\n",
-            "Rajshahi_supply                                0\n",
-            "Rajshahi_load                                  0\n",
-            "Mymensingh_demand                              0\n",
-            "Mymensingh_supply                              0\n",
-            "Mymensingh_load                                0\n",
-            "Sylhet_demand                                  0\n",
-            "Sylhet_supply                                  0\n",
-            "Sylhet_load                                    0\n",
-            "Barishal_demand                                0\n",
-            "Barishal_supply                                0\n",
-            "Barishal_load                                  0\n",
-            "Rangpur_demand                                 0\n",
-            "Rangpur_supply                                 0\n",
-            "Rangpur_load                                   0\n",
-            "Cumilla_demand                                 0\n",
-            "Cumilla_supply                                 0\n",
-            "Cumilla_load                                   0\n",
-            "Khulna_demand                                  0\n",
-            "Khulna_supply                                  0\n",
-            "Khulna_load                                    0\n",
-            "Holiday name                                   0\n",
-            "Holiday_cat                                    0\n",
-            "dtype: int64\n",
-            "Final null values: 0\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stderr",
-          "text": [
-            "2026-12-12 13:32:54.171 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "Random Forest R2: 0.8155832804974174 MAE: 629.3184797014223 RMSE: 900.4394641529727\n",
-            "XGBoost R2: 0.7727543372100444 MAE: 716.0890663612248 RMSE: 999.5445976345255\n"
-          ]
-        },
-        {
-          "output_type": "stream",
-          "name": "stderr",
-          "text": [
-            "2026-12-12 13:32:54.173 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.175 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.177 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.179 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.182 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.183 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.185 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.186 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.187 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.189 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.193 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.194 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.195 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.195 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.197 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.197 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.198 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.199 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.200 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.204 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.204 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.205 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.207 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.208 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.209 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.211 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.211 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.212 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.213 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.214 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.215 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.216 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.217 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.218 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.219 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.219 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.220 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.222 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.223 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.224 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.225 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.226 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.227 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.228 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.230 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.231 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.232 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.233 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.234 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.235 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.236 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.237 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.238 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.239 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.240 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.241 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.242 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.243 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.244 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.245 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.246 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.247 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.248 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.249 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.252 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.252 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.253 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.255 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.255 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.256 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.257 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.258 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.258 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.259 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.409 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.410 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n",
-            "2026-12-12 13:32:54.411 Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.\n"
-          ]
-        },
-        {
-          "output_type": "execute_result",
-          "data": {
-            "text/plain": [
-              "DeltaGenerator()"
-            ]
-          },
-          "metadata": {},
-          "execution_count": 5
-        }
-      ]
+# Tomorrow's electricity demand predictor (Bangladesh)
+import os
+import pandas as pd
+import numpy as np
+import streamlit as st
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
+
+# xgboost is optional, app still runs with random forest if it is not installed
+try:
+    from xgboost import XGBRegressor
+    has_xgb = True
+except ImportError:
+    has_xgb = False
+
+st.title("Bangladesh Electricity Demand Predictor")
+if not has_xgb:
+    st.warning("xgboost is not installed, so only Random Forest is shown. Run: pip install xgboost")
+
+TARGET = "Max. Demand at eve. peak (Generation end)"
+TEMP = "Maximum Temperature in Dhaka was"
+BAD_TEXT = ["_", "-", "--", "?", "n/a", "na", "nan", "none", "null", ""]
+
+
+def read_file():
+    # look for the csv or xlsx in the current folder and in colab's /content
+    for folder in [".", "/content"]:
+        for name in ["Bangladesh_Electricity_Dataset_2019_2026.csv",
+                     "Bangladesh_Electricity_Dataset_2019_2026.xlsx"]:
+            path = os.path.join(folder, name)
+            if os.path.exists(path):
+                if name.endswith(".xlsx"):
+                    return pd.read_excel(path)
+                return pd.read_csv(path)
+    st.error("Dataset file not found. Keep it in the same folder as app.py")
+    st.stop()
+
+
+@st.cache_data
+def load_data():
+    df = read_file()
+    print("BEFORE CLEANING")
+    df.info()
+    print(df.isnull().sum())
+    nulls_before = int(df.isnull().sum().sum())
+
+    # fix dates, remove duplicate rows and duplicate dates
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df = df.dropna(subset=["Date"])
+    df = df.drop_duplicates()
+    df = df.drop_duplicates(subset="Date", keep="last")
+    df = df.sort_values("Date").reset_index(drop=True)
+
+    # drop columns with more than 50% missing
+    df = df.drop(columns=df.columns[df.isnull().mean() > 0.5])
+
+    # text columns: strip, lowercase, fix fake missing values, convert numbers stored as text
+    for c in df.select_dtypes(include=["object", "string"]).columns:
+        df[c] = df[c].astype(str).str.strip().str.lower()
+        df[c] = df[c].replace(BAD_TEXT, np.nan)
+        num = pd.to_numeric(df[c].str.replace(r"[^0-9.\-]", "", regex=True), errors="coerce")
+        if num.notna().mean() > 0.8:
+            df[c] = num
+
+    # impossible values -> missing (negative demand, strange temperature)
+    df.loc[df[TARGET] <= 0, TARGET] = np.nan
+    df.loc[(df[TEMP] < 10) | (df[TEMP] > 50), TEMP] = np.nan
+
+    # fill missing: numbers -> neighbour days, then median, text -> mode
+    num_cols = df.select_dtypes(include="number").columns
+    df[num_cols] = df[num_cols].interpolate(limit_direction="both")
+    df[num_cols] = df[num_cols].fillna(df[num_cols].median())
+    for c in df.select_dtypes(include=["object", "string"]).columns:
+        df[c] = df[c].fillna(df[c].mode()[0])
+
+    # clip outliers in the target using IQR
+    q1, q3 = df[TARGET].quantile(0.25), df[TARGET].quantile(0.75)
+    df[TARGET] = df[TARGET].clip(q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1))
+
+    print("AFTER CLEANING")
+    df.info()
+    print(df.isnull().sum())
+
+    # keep needed columns, add missing days
+    df = df[["Date", TARGET, TEMP, "Holiday_cat"]]
+    df = df.set_index("Date").asfreq("D")
+    df = df.interpolate(limit_direction="both").reset_index()
+    df.columns = ["date", "demand", "temp", "holiday"]
+    df["holiday"] = df["holiday"].round().astype(int)
+    nulls_after = int(df.isnull().sum().sum())
+    print("Final null values:", nulls_after)
+    return df, nulls_before, nulls_after
+
+
+@st.cache_resource
+def train_model(df):
+    d = pd.DataFrame()
+    d["today"] = df["demand"]
+    d["lag1"] = df["demand"].shift(1)              # yesterday
+    d["lag7"] = df["demand"].shift(7)              # 7 days ago
+    d["avg7"] = df["demand"].rolling(7).mean()     # last 7 days average
+    d["temp"] = df["temp"]
+    d["dow"] = (df["date"] + pd.Timedelta(days=1)).dt.dayofweek   # tomorrow's weekday
+    d["month"] = (df["date"] + pd.Timedelta(days=1)).dt.month
+    d["holiday"] = df["holiday"].shift(-1)         # tomorrow's holiday type
+    d["change"] = df["demand"].shift(-1) - df["demand"]   # target: change from today
+    d = d.dropna()     # only the first 7 rows and the last row are dropped here
+
+    X = d.drop(columns="change")
+    y = d["change"]
+    # no shuffle because this is time series data
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
+
+    models = {
+        "Random Forest": RandomForestRegressor(n_estimators=200, min_samples_leaf=5, random_state=42),
     }
-  ]
-}
+    if has_xgb:
+        models["XGBoost"] = XGBRegressor(n_estimators=300, learning_rate=0.05, max_depth=4, random_state=42)
+    results = []
+    for name, model in models.items():
+        model.fit(X_train, y_train)
+        y_pred = model.predict(X_test) + X_test["today"]
+        y_true = y_test + X_test["today"]
+        r2 = r2_score(y_true, y_pred)
+        mae = mean_absolute_error(y_true, y_pred)
+        rmse = np.sqrt(mean_squared_error(y_true, y_pred))
+        print(name, "R2:", r2, "MAE:", mae, "RMSE:", rmse)
+        results.append([name, round(r2, 3), round(mae), round(rmse)])
+    results = pd.DataFrame(results, columns=["Model", "R2", "MAE (MW)", "RMSE (MW)"])
+    return models, results
+
+
+df, nulls_before, nulls_after = load_data()
+models, results = train_model(df)
+
+with st.expander("Data cleaning report"):
+    st.write("Rows after cleaning: %d" % len(df))
+    st.write("Null values before cleaning: %d" % nulls_before)
+    st.write("Null values after cleaning: %d" % nulls_after)
+
+st.subheader("Model comparison (test data)")
+st.table(results)
+
+choice = st.selectbox("Choose model", list(models.keys()))
+score = results[results["Model"] == choice].iloc[0]
+st.write("%s score -> R2: %.3f | MAE: %.0f MW | RMSE: %.0f MW" % (choice, score["R2"], score["MAE (MW)"], score["RMSE (MW)"]))
+
+# default values = last row of the dataset
+last = df.iloc[-1]
+st.subheader("Enter today's data")
+today = st.number_input("Today's peak demand (MW)", value=float(last["demand"]))
+lag1 = st.number_input("Yesterday's peak demand (MW)", value=float(df["demand"].iloc[-2]))
+lag7 = st.number_input("Peak demand 7 days ago (MW)", value=float(df["demand"].iloc[-8]))
+avg7 = st.number_input("Average peak demand of last 7 days (MW)", value=float(df["demand"].iloc[-7:].mean()))
+temp = st.number_input("Today's max temperature in Dhaka (C)", value=float(last["temp"]))
+tomorrow = st.date_input("Tomorrow's date", value=(last["date"] + pd.Timedelta(days=1)).date())
+holiday = st.selectbox("Tomorrow is a holiday? (0 = no, 1-3 = holiday type)", [0, 1, 2, 3])
+
+if st.button("Predict tomorrow's demand"):
+    row = pd.DataFrame([[today, lag1, lag7, avg7, temp, tomorrow.weekday(), tomorrow.month, holiday]],
+                       columns=["today", "lag1", "lag7", "avg7", "temp", "dow", "month", "holiday"])
+    pred = today + models[choice].predict(row)[0]
+    st.success("%s predicts %.0f MW for %s" % (choice, pred, tomorrow))
+
+st.subheader("Recent demand")
+st.line_chart(df.set_index("date")["demand"].tail(120))
